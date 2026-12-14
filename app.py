@@ -201,13 +201,16 @@ def calc_expenses(df: pd.DataFrame) -> pd.DataFrame:
 
     receipt = d["Receipt ref"].fillna("").astype(str).str.strip() != ""
     disb = d["Disbursement"].fillna(False).astype(bool)
-    d["Bucket"] = np.where(disb & receipt, "B", "A")
+    ratecard_only = override.isna() & d["Category"].isin(DEFAULT_RATES.keys())
+    d["Bucket"] = np.where(disb & receipt & ~ratecard_only, "B", "A")
 
     flags = []
     for i in d.index:
         f = []
         if disb[i] and not receipt[i]:
             f.append("Marked as disbursement but no receipt: billed as fee recovery")
+        elif disb[i] and ratecard_only[i]:
+            f.append("Priced from the rate card, not a receipt: billed as fee recovery. Enter the receipt amount as the rate override to treat it as a disbursement")
         if pd.isna(d.at[i, "Rate used"]):
             f.append("No rate set for this category")
         if d.at[i, "Qty"] == 0:
@@ -245,10 +248,11 @@ with tab_matter:
     st.subheader("Matter details")
     c1, c2 = st.columns(2)
     with c1:
-        client = st.text_input("Client", "Sample Logistics Ltd")
+        is_sample = st.session_state.get("is_sample", False)
+        client = st.text_input("Client", "Sample Logistics Ltd" if is_sample else "")
         client_pin = st.text_input("Client KRA PIN", "")
-        matter_ref = st.text_input("Matter reference", "SL-2026-019")
-        matter_title = st.text_input("Matter title", "Commercial claim, High Court")
+        matter_ref = st.text_input("Matter reference", "SL-2026-019" if is_sample else "")
+        matter_title = st.text_input("Matter title", "Commercial claim, High Court" if is_sample else "")
     with c2:
         matter_type = st.selectbox(
             "Matter type", ["Litigation", "Conveyancing", "Commercial advisory", "Arbitration"]
@@ -257,6 +261,8 @@ with tab_matter:
         p1, p2 = st.columns(2)
         period_start = p1.date_input("Period from", date(2026, 11, 1))
         period_end = p2.date_input("Period to", date(2026, 11, 30))
+        if period_end < period_start:
+            st.error("Period to is before Period from. Correct the dates.")
 
     st.subheader("Fee basis and retainer")
     basis = st.radio(
@@ -274,7 +280,7 @@ with tab_matter:
         disabled=(basis != "Scale fee (ARO)"),
         help="Enter the figure from the current Order for this matter type.",
     )
-    retainer = b2.number_input("Retainer / deposit received (KES)", min_value=0.0, value=200000.0, step=5000.0)
+    retainer = b2.number_input("Retainer / deposit received (KES)", min_value=0.0, value=200000.0 if is_sample else 0.0, step=5000.0)
     if basis == "Scale fee (ARO)":
         st.caption("Time is still logged on the next tabs, but only to measure what the matter earned per hour.")
 
@@ -379,6 +385,10 @@ exceptions = []
 if len(exp):
     for _, r in exp[exp["Flag"] != ""].iterrows():
         exceptions.append(f"{r['Category']} - {r['Description']}: {r['Flag']}")
+if len(tm) and (tm["Hours"] == 0).any():
+    exceptions.append("Time entries with zero hours")
+if period_end < period_start:
+    exceptions.append("Statement period ends before it starts")
 if basis == "Scale fee (ARO)" and scale_fee == 0:
     exceptions.append("Scale fee basis selected but no scale fee entered")
 if basis == "Hourly time" and hours_total == 0:
@@ -406,7 +416,9 @@ def build_html() -> str:
             tds = ""
             for c in cols:
                 v = r[c]
-                if isinstance(v, (int, float, np.floating)) and c in ("Amount", "Rate used", "Rate"):
+                if isinstance(v, (float, np.floating)) and np.isnan(v):
+                    tds += "<td></td>"
+                elif isinstance(v, (int, float, np.floating)) and c in ("Amount", "Rate used", "Rate"):
                     tds += f'<td style="text-align:right">{money(float(v))}</td>'
                 elif isinstance(v, (int, float, np.floating)):
                     tds += f'<td style="text-align:right">{float(v):,.2f}</td>'
@@ -464,7 +476,7 @@ h2,h3{{margin-bottom:4px}}
 <tr><td>Part B at cost</td><td style="text-align:right">{money(exp_b)}</td></tr>
 <tr class="tot"><td>Gross invoice</td><td style="text-align:right">{money(gross)}</td></tr>
 <tr><td>Less retainer received</td><td style="text-align:right">({money(retainer)})</td></tr>
-<tr class="tot"><td>Balance due</td><td style="text-align:right">{money(balance)}</td></tr>
+<tr class="tot"><td>{'Balance due' if balance >= 0 else 'Credit to client (retainer exceeds invoice)'}</td><td style="text-align:right">{money(abs(balance))}</td></tr>
 </table>
 <p style="font-size:13px">Withholding tax at {wht_rate:g}% on Part A, if the client is a withholding agent: KES {money(wht)}.
 Tax treatment to be confirmed with the firm's tax advisor.</p>
@@ -485,7 +497,10 @@ with tab_stmt:
     m1.metric("Professional fees (KES)", money(fees))
     m2.metric("Part A with VAT (KES)", money(bucket_a + vat))
     m3.metric("Part B disbursements (KES)", money(exp_b))
-    m4.metric("Balance due (KES)", money(balance))
+    m4.metric(
+        "Balance due (KES)" if balance >= 0 else "Credit to client (KES)",
+        money(abs(balance)),
+    )
 
     st.markdown("**Settlement**")
     settle = pd.DataFrame(
@@ -497,7 +512,7 @@ with tab_stmt:
             ("Part B client disbursements at cost", exp_b),
             ("Gross invoice", gross),
             ("Less retainer received", -retainer),
-            ("Balance due", balance),
+            ("Balance due" if balance >= 0 else "Credit to client (retainer exceeds invoice)", abs(balance)),
         ],
         columns=["Line", "KES"],
     )
@@ -527,7 +542,7 @@ with tab_stmt:
     d1.download_button(
         "Statement (HTML, print to PDF)",
         data=build_html(),
-        file_name=f"statement_{matter_ref}.html",
+        file_name=f"statement_{matter_ref or 'matter'}.html",
         mime="text/html",
         width="stretch",
     )
@@ -535,7 +550,7 @@ with tab_stmt:
         d2.download_button(
             "Expenses (CSV)",
             data=exp.to_csv(index=False),
-            file_name=f"expenses_{matter_ref}.csv",
+            file_name=f"expenses_{matter_ref or 'matter'}.csv",
             mime="text/csv",
             width="stretch",
         )
@@ -543,7 +558,7 @@ with tab_stmt:
         d3.download_button(
             "Time log (CSV)",
             data=tm.to_csv(index=False),
-            file_name=f"time_{matter_ref}.csv",
+            file_name=f"time_{matter_ref or 'matter'}.csv",
             mime="text/csv",
             width="stretch",
         )
