@@ -1,0 +1,7 @@
+# Never commit client data or credentials
+.streamlit/secrets.toml
+*.db
+*.sqlite
+*.sqlite3
+__pycache__/
+*.pyc
